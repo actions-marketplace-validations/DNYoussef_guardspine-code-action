@@ -30,7 +30,7 @@ When an auditor asks "How did this payment logic change get approved?", GitHub g
 | `OPENROUTER_API_KEY` | Pick one | Recommended - single key, 100+ models |
 | `ANTHROPIC_API_KEY` | Pick one | Direct Claude access |
 | `OPENAI_API_KEY` | Pick one | Direct GPT access |
-| `PII_SHIELD_API_KEY` | Optional | Enable [PII-Shield](#pii-shield-integration) secret redaction |
+| `PII_SHIELD_API_KEY` | Deprecated | No longer used. [PII-Shield](#pii-shield-integration) runs in-process; enable with `pii_shield_enabled: true` |
 
 Ollama requires no API key (self-hosted, air-gapped).
 
@@ -49,17 +49,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: DNYoussef/codeguard-action@v1
+      - uses: DNYoussef/guardspine-code-action@v2
         id: guard
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
           risk_threshold: L3
-          # PII-Shield: strip secrets from AI prompts & evidence bundles
+          # PII-Shield: strip secrets from AI prompts & evidence bundles.
+          # Runs in-process via WASM -- no endpoint or API key needed.
           pii_shield_enabled: true
-          pii_shield_endpoint: ${{ vars.PII_SHIELD_ENDPOINT }}  # or omit for local mode
-        env:
-          PII_SHIELD_API_KEY: ${{ secrets.PII_SHIELD_API_KEY }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -74,7 +72,7 @@ jobs:
 pip install guardspine-verify && guardspine-verify .guardspine/bundles/*.json
 ```
 
-> **Troubleshooting**: Missing artifact? Ensure `bundle_dir` matches upload path. Hard fail on L4? Set `fail_on_high_risk: false` (default). No AI review? Provide at least one API key and set `ai_review: true` (default). PII-Shield failing? Check endpoint connectivity or set `pii_shield_fail_closed: false` for advisory mode.
+> **Troubleshooting**: Missing artifact? Ensure `bundle_dir` matches upload path. Hard fail on L4? Set `fail_on_high_risk: false` (default). No AI review? Provide at least one API key and set `ai_review: true` (default). PII-Shield failing? It runs in-process (no endpoint to check); set `pii_shield_fail_closed: false` for advisory mode.
 
 ---
 
@@ -190,7 +188,7 @@ Runtime dependency floors (`requirements.in`; locked with hashes in
 | `guardspine-kernel>=0.2.0` | Evidence bundle types and canonical JSON |
 | `openai>=1.0.0` | OpenAI/OpenRouter API adapter |
 | `anthropic>=0.18.0` | Anthropic API adapter |
-| `wasmtime>=16.0.0` | WASM runtime for PII-Shield local mode |
+| `pii-shield-wasi==2.1.1` | In-process PII-Shield redaction engine (WASM) |
 | `toml==0.10.2` | TOML parsing |
 
 The decision engine (`src/decision_engine.py`) is the canonical copy. It was originally developed in `guardspine-product`, which was frozen on 2026-04-04. There is no upstream to sync from. This file is self-contained (depends only on stdlib + yaml) and is owned by this repo.
@@ -243,7 +241,7 @@ Verify any bundle independently -- see [Verification](#verification) section bel
 
 ### Compliance Rubrics
 
-Pre-built rubric YAML files ship in `rubrics/builtin/`:
+Pre-built rubric YAML files come from the pinned `guardspine-prompts` package:
 
 | Rubric | File | Purpose |
 |--------|------|---------|
@@ -262,7 +260,7 @@ Custom rubrics are YAML files with a `rules` key. Place them in `.guardspine/rub
 > **Note**: These are *evidence mappings* that help document your existing controls -- they do not make you compliant by themselves. Always work with your auditors.
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     rubric: hipaa  # or: soc2, pci-dss, default, security, or path to custom YAML
 ```
@@ -272,7 +270,7 @@ Custom rubrics are YAML files with a `rules` key. Place them in `.guardspine/rub
 Export findings to GitHub Security tab:
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     upload_sarif: true
 
@@ -286,7 +284,7 @@ Export findings to GitHub Security tab:
 Clean PRs (decision=merge, tier below threshold) can be auto-merged:
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     auto_merge: true
     auto_merge_method: squash  # or merge, rebase
@@ -348,7 +346,7 @@ Requires `contents: write` permission on the workflow.
 ### Custom Risk Threshold per Branch
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     risk_threshold: ${{ github.base_ref == 'main' && 'L2' || 'L3' }}
 ```
@@ -356,7 +354,7 @@ Requires `contents: write` permission on the workflow.
 ### Custom Decision Policy
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     decision_policy: strict  # or: advisory, standard, path/to/custom.yaml
 ```
@@ -382,7 +380,7 @@ size_thresholds:
 ```
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     risk_policy: .guardspine/risk-policy.yaml
 ```
@@ -394,7 +392,7 @@ Configure up to 3 AI models for tier-based review. Models are used based on risk
 #### Option 1: OpenRouter (Recommended - 3 diverse models via single API)
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     github_token: ${{ secrets.GITHUB_TOKEN }}
     openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
@@ -406,7 +404,7 @@ Configure up to 3 AI models for tier-based review. Models are used based on risk
 #### Option 2: Ollama (Air-Gapped - 3 local models)
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     github_token: ${{ secrets.GITHUB_TOKEN }}
     ollama_host: http://localhost:11434
@@ -418,7 +416,7 @@ Configure up to 3 AI models for tier-based review. Models are used based on risk
 #### Option 3: Mixed Providers (diversity of opinion)
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     github_token: ${{ secrets.GITHUB_TOKEN }}
     anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -435,12 +433,12 @@ Just provide one API key -- GuardSpine Code will use default models:
 
 ```yaml
 # Anthropic only (uses Claude Haiku 4.5 for all tiers)
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
 
 # OpenAI only (uses GPT 4.1 Mini for all tiers)
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     openai_api_key: ${{ secrets.OPENAI_API_KEY }}
 ```
@@ -470,7 +468,7 @@ jobs:
       - name: Pull Ollama model
         run: |
           curl -X POST http://localhost:11434/api/pull -d '{"name": "llama3.3"}'
-      - uses: DNYoussef/codeguard-action@v1
+      - uses: DNYoussef/guardspine-code-action@v2
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           ollama_host: http://localhost:11434
@@ -480,7 +478,7 @@ jobs:
 ### Archive Evidence Bundles
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   id: codeguard
 
 - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -498,7 +496,7 @@ strategy:
     rubric: [soc2, hipaa, pci-dss]
 
 steps:
-  - uses: DNYoussef/codeguard-action@v1
+  - uses: DNYoussef/guardspine-code-action@v2
     with:
       rubric: ${{ matrix.rubric }}
 ```
@@ -604,7 +602,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: DNYoussef/codeguard-action@v1
+      - uses: DNYoussef/guardspine-code-action@v2
         id: codeguard
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -704,28 +702,29 @@ The raw diff is **never** modified. PII-Shield operates on copies sent to AI mod
 ### PII-Shield Configuration
 
 ```yaml
-- uses: DNYoussef/codeguard-action@v1
+- uses: DNYoussef/guardspine-code-action@v2
   with:
     github_token: ${{ secrets.GITHUB_TOKEN }}
     openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
     pii_shield_enabled: true
-    pii_shield_endpoint: https://pii-shield.your-org.internal/sanitize
     pii_shield_salt_fingerprint: sha256:your-org-salt-fingerprint
     pii_shield_fail_closed: true
     pii_shield_sanitize_comments: true
     pii_shield_sanitize_bundle: true
     pii_shield_sanitize_sarif: true
-  env:
-    PII_SHIELD_API_KEY: ${{ secrets.PII_SHIELD_API_KEY }}
 ```
+
+Redaction runs in-process on the Actions runner via the published
+`pii-shield-wasi` WASM package. No endpoint, API key, or network access is
+required, and nothing being sanitized leaves the runner.
 
 | Input | Default | Description |
 |-------|---------|-------------|
 | `pii_shield_enabled` | `false` | Enable PII-Shield sanitization |
-| `pii_shield_mode` | `auto` | Detection mode: `auto`, `local`, or `remote` |
-| `pii_shield_endpoint` | `""` | Remote PII-Shield API URL (empty = local mode) |
-| `pii_shield_api_key` | `""` | API key for remote PII-Shield endpoint |
-| `pii_shield_timeout` | `5` | HTTP timeout in seconds for remote calls |
+| `pii_shield_mode` | `auto` | `auto` and `remote` both sanitize in-process; `local` is rejected when the shield is enabled (it performs no redaction, so the run fails instead of passing raw text through) |
+| `pii_shield_endpoint` | `""` | Deprecated, ignored. Redaction is in-process; a value only produces a warning |
+| `pii_shield_api_key` | `""` | Deprecated, ignored. There is no endpoint to authenticate to |
+| `pii_shield_timeout` | `5` | Deprecated, ignored. There is no HTTP request to time out |
 | `pii_shield_salt_fingerprint` | `sha256:00000000` | Non-secret fingerprint identifying the HMAC salt |
 | `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur |
 | `pii_shield_sanitize_comments` | `true` | Sanitize PR comments before posting |
@@ -771,12 +770,8 @@ codeguard-action/
     pr_commenter.py       Decision Card rendering and posting
     sarif_exporter.py     SARIF output for GitHub Security tab
     canonical_json.py     RFC 8785 canonical JSON serialization
-    pii_shield.py         PII-Shield client (local + remote modes)
+    pii_shield.py         PII-Shield client (in-process WASM, no network)
     decision_profiles/    YAML policy files (standard, strict, advisory)
-    adapters/
-      pii_wasm_client.py  WASM-based PII-Shield for local mode
-  rubrics/
-    builtin/              Shipped rubric YAML files (soc2, hipaa, pci-dss, etc.)
   tests/                  Test suite
   eval/                   Evaluation harness
   docs/                   Documentation and demo images

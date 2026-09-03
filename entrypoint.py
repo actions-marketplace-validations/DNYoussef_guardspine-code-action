@@ -15,6 +15,7 @@ import sys
 import hashlib
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -24,7 +25,7 @@ from github.PullRequest import PullRequest
 
 from src.analyzer import DiffAnalyzer
 from src.risk_classifier import RiskClassifier
-from src.bundle_generator import BundleGenerator
+from src.bundle_generator import BundleGenerator, build_governance_record
 from src.pr_commenter import PRCommenter
 from src.sarif_exporter import SARIFExporter
 from src.pii_shield import PIIShieldClient, PIIShieldError
@@ -137,8 +138,18 @@ def _init_sanitization_summary(
     details = pii_result.to_metadata().get("details", {})
     return {
         "engine_name": "pii-shield",
-        "engine_version": str(details.get("engine_version") or details.get("schema_version") or "unknown"),
-        "method": "provider_native" if pii_result.mode == "remote" else "deterministic_hmac",
+        # Set by the WASM client from installed package metadata; "unknown"
+        # only when that metadata is unreadable or the engine never ran
+        # (passthrough modes). The old schema_version fallback was an
+        # HTTP-response field nothing sets any more, so it always fell
+        # through and every summary said "unknown" -- a field that is
+        # always "unknown" trains people to ignore the summary.
+        "engine_version": str(details.get("engine_version") or "unknown"),
+        # Constant on purpose: the "provider_native" branch keyed on
+        # mode == "remote", which no result can report since the HTTP
+        # client was deleted. Redaction is always the engine's
+        # deterministic HMAC tokenization now.
+        "method": "deterministic_hmac",
         "token_format": "[HIDDEN:<id>]",
         "salt_fingerprint": salt_fingerprint,
         "redaction_count": 0,
@@ -173,8 +184,45 @@ def _record_sanitization_stage(
     return summary
 
 
-def _post_to_backend(api_url: str, api_key: str, path: str, payload: dict) -> bool:
-    """POST JSON to the GuardSpine backend. Returns True on success."""
+class _StripAuthOnCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Drop the Authorization header if a redirect crosses origin.
+
+    urllib's default redirect handler re-sends every header -- including the
+    Bearer API key -- to the redirect target, even a different host. A
+    backend/CDN redirect could therefore forward the production key to an
+    arbitrary origin. Same-origin redirects (scheme+host+port unchanged) keep
+    working; a cross-origin redirect gets the request WITHOUT the credential.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            def _origin(u):
+                s = urllib.parse.urlsplit(u)
+                # Normalize the default port so https://h and https://h:443 are
+                # the SAME origin (a redirect that only makes the default port
+                # explicit must not spuriously strip auth).
+                port = s.port or {"https": 443, "http": 80}.get(s.scheme)
+                return (s.scheme, s.hostname, port)
+
+            if _origin(req.full_url) != _origin(newurl):
+                for store in (getattr(new, "headers", {}), getattr(new, "unredirected_hdrs", {})):
+                    for k in [h for h in store if h.lower() == "authorization"]:
+                        store.pop(k, None)
+        return new
+
+
+_ORIGIN_SAFE_OPENER = urllib.request.build_opener(_StripAuthOnCrossOriginRedirect)
+
+
+def _post_to_backend(api_url: str, api_key: str, path: str, payload: dict):
+    """POST JSON to the GuardSpine backend.
+
+    Returns the parsed response dict on a 2xx (``{}`` if the body is empty/not
+    JSON), or ``None`` on any failure (HTTP error, unreachable, exception).
+    Callers get the response so they can check ``verified``; ``None`` is an
+    unambiguous "the evidence did not land" signal (see ``_bundle_sync_failed``).
+    """
     url = api_url.rstrip("/") + path
     body = json.dumps(payload, default=str).encode("utf-8")
     req = urllib.request.Request(
@@ -187,9 +235,13 @@ def _post_to_backend(api_url: str, api_key: str, path: str, payload: dict) -> bo
         method="POST",
     )
     try:
-        resp = urllib.request.urlopen(req, timeout=15)
-        resp.read()
-        return True
+        resp = _ORIGIN_SAFE_OPENER.open(req, timeout=15)
+        raw = resp.read()
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:200]
         print(f"::warning::GuardSpine backend POST {path} failed ({exc.code}): {detail}")
@@ -197,7 +249,223 @@ def _post_to_backend(api_url: str, api_key: str, path: str, payload: dict) -> bo
         print(f"::warning::GuardSpine backend unreachable ({path}): {exc.reason}")
     except Exception as exc:
         print(f"::warning::GuardSpine backend POST {path} error: {exc}")
-    return False
+    return None
+
+
+def _bundle_sync_failed(import_result) -> bool:
+    """Did the evidence bundle fail to durably land + verify in the backend?
+
+    ``import_result`` is what ``_post_to_backend("/bundles/import", ...)``
+    returned. STRICT: only an explicit ``verified: True`` counts as success.
+    The backend contract guarantees a 2xx carries ``verified`` (unverified
+    imports are rejected 422), so anything else -- ``None``, missing field,
+    ``null``, ``0``, ``"false"`` -- means the evidence did not provably land.
+    """
+    return not (isinstance(import_result, dict) and import_result.get("verified") is True)
+
+
+def _bundle_is_signed(bundle) -> bool:
+    """Does this bundle carry an attestation signature?
+
+    STRICT, and deliberately so: only a non-empty LIST of signatures counts.
+    Absent, empty, ``null`` or a truthy non-list all resolve to False, because
+    "we cannot tell" must land on the weaker claim rather than the stronger.
+
+    Note this reads the RESULT, not the key. A run that supplied a key which
+    then produced no signature is unsigned, and saying otherwise would be the
+    exact lie this guards against.
+    """
+    return bool(isinstance(bundle, dict)
+                and isinstance(bundle.get("signatures"), list)
+                and bundle["signatures"])
+
+
+def _attestation_notice(bundle) -> Optional[str]:
+    """The GitHub annotation for an unsigned bundle, or None when signed.
+
+    Two tiers exist by design (see BundleGenerator.seal_bundle): the keyless
+    ``bundle_hash`` is tamper-evidence anyone can recompute, while a signature
+    adds non-repudiation. Both are legitimate; conflating them is not. Emitting
+    nothing let an unsigned bundle be uploaded as a 90-day evidence artifact
+    while the run said only "Evidence bundle generated".
+
+    Returns None when signed so the annotation stays rare enough to read -- a
+    warning on every run trains reviewers to ignore it.
+    """
+    if _bundle_is_signed(bundle):
+        return None
+    return (
+        "::warning::Evidence bundle is NOT signed: it carries the keyless "
+        "bundle_hash (tamper-evidence, recomputable by anyone) but no "
+        "attestation signature, so it does not establish non-repudiation. "
+        "Set the attestation_key input to sign it."
+    )
+
+
+class RubricUnavailableError(RuntimeError):
+    """The configured rubric cannot be resolved from a trusted source.
+
+    Raised rather than returning None so the scan stops instead of silently
+    governing with a different policy. See the fail-closed gate in
+    tests/test_rubric_resolution_fails_closed.py.
+    """
+
+def _base_ref_file(workspace: Path, path: str) -> tuple[Optional[str], Optional[str], list[str]]:
+    """Read a repository file from the PR base ref, not the checkout."""
+    import subprocess
+
+    base_ref = get_env("GITHUB_BASE_REF")
+    if not base_ref:
+        return None, None, []
+
+    failures: list[str] = []
+    for ref in (f"origin/{base_ref}", base_ref):
+        try:
+            result = subprocess.run(
+                # -c safe.directory: the action runs as root inside its
+                # container against a workspace owned by the runner user, so
+                # git refuses the repository as "dubious ownership" and every
+                # read fails. Verified live on v2.4.0: without this the
+                # base-ref lookup returned nothing and the scan fell back to
+                # the default pack, which is the failure this whole path
+                # exists to prevent. Read-only command against a checkout the
+                # runner already made; nothing further is being trusted.
+                ["git", "-c", f"safe.directory={workspace}", "show", f"{ref}:{path}"],
+                cwd=str(workspace), capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{ref}: {exc}")
+            continue
+        if result.returncode == 0:
+            return result.stdout, ref, failures
+        failures.append(f"{ref}: {result.stderr.strip() or f'exit {result.returncode}'}")
+    return None, None, failures
+
+
+def _base_ref_config_packs(workspace: Path) -> list[str]:
+    """Read rubric_packs from .guardspine/config.yml AS OF THE BASE REF.
+
+    Governance config must not be PR-controlled. actions/checkout leaves the PR
+    head in the workspace, so reading the file from disk would let a PR ship a
+    pack that matches nothing, point rubric_packs at it, and be judged by a
+    policy it wrote for itself (verified: zero findings on obvious payment code).
+
+    Reads the base ref's copy via git instead. If the base ref is unavailable
+    (not a PR, or a shallow clone without it), returns [] -- the scan falls back
+    to the workflow's `rubric:` input rather than trusting the PR's copy.
+    """
+    config_text, ref, failures = _base_ref_file(workspace, ".guardspine/config.yml")
+    if config_text is not None:
+        packs = RiskClassifier.parse_config_packs(config_text)
+        if packs:
+            print(f"Rubric packs (from base ref {ref}): {', '.join(packs)}")
+        return packs
+    if not get_env("GITHUB_BASE_REF"):
+        return []  # not a pull_request event; nothing to compare against
+
+    # Say WHY it failed. The first version of this warning did not, so a git
+    # ownership refusal was indistinguishable from a repo that has no config.
+    print(
+        "::warning::Could not read .guardspine/config.yml from the base ref; "
+        "ignoring rubric_packs (the PR's own copy is not trusted). "
+        + " | ".join(failures)
+    )
+    return []
+
+
+def _trusted_rubric_path(
+    workspace: Path, rubric: str, rubrics_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a rubric from the base ref on PRs, otherwise from the workspace."""
+    if not get_env("GITHUB_BASE_REF"):
+        bases = [workspace]
+        if rubrics_dir:
+            bases.append(rubrics_dir)
+        return resolve_existing_file(rubric, bases=bases, extensions=("", ".yaml", ".yml"))
+
+    workspace = workspace.resolve()
+    candidate = Path(rubric)
+    roots = [workspace]
+    if rubrics_dir:
+        rubrics_dir = Path(rubrics_dir)
+        roots.append(rubrics_dir if rubrics_dir.is_absolute() else workspace / rubrics_dir)
+    if candidate.is_absolute():
+        roots = [Path(".")]
+
+    failures: list[str] = []
+    seen: set[Path] = set()
+    for root in roots:
+        base = candidate if candidate.is_absolute() else root / candidate
+        for ext in ("", ".yaml", ".yml"):
+            path = base if (not ext or base.suffix) else base.with_suffix(ext)
+            path = path.resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                repo_path = path.relative_to(workspace).as_posix()
+            except ValueError:
+                continue  # external files cannot be a PR's governing policy
+            text, _ref, read_failures = _base_ref_file(workspace, repo_path)
+            if text is None:
+                failures.extend(f"{repo_path} ({failure})" for failure in read_failures)
+                continue
+
+            import atexit
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=path.suffix or ".yaml", delete=False, encoding="utf-8",
+            ) as trusted_file:
+                trusted_file.write(text)
+            trusted_path = Path(trusted_file.name)
+            atexit.register(trusted_path.unlink, missing_ok=True)
+            return trusted_path
+
+    raise RubricUnavailableError(
+        f"Rubric '{rubric}' is not available from the base ref, so it "
+        "cannot govern this scan. Refusing the PR's copy is deliberate: a "
+        "pull request must not supply the policy that reviews it. "
+        "Fix: merge the rubric to the default branch first, then it governs "
+        "every later PR -- governance changes by being merged, the same rule "
+        "the rubric_packs list already follows. "
+        "This previously fell back to the default rubric and exited green, "
+        "so five generic rules governed the change while the config named "
+        "something else. "
+        + " | ".join(failures)
+    )
+
+
+def _governing_rubric_path(
+    workspace: Path, rubric: str, rubrics_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Return the single trusted rubric path that governs this scan."""
+    workspace = workspace.resolve()
+
+    # A pack that SHIPS in the image is not repo content, so the base ref has
+    # nothing to say about it -- resolve it by NAME, before any git read.
+    #
+    # This used to be inferred by discovering the name and then checking the
+    # discovered path against the shipped set. That works only while discovery
+    # succeeds; when it does not (packaging hiccup, or a stubbed classifier),
+    # a shipped name fell through to the base-ref path. Harmless while that
+    # path degraded to `default`; fatal once it raises. CI caught exactly this:
+    # `default` failing with "not a git repository" on a workspace that is not
+    # a repo. The most common rubric in the product must not depend on a git
+    # read to resolve.
+    shipped = RiskClassifier.shipped_rubrics()
+    if rubric in shipped:
+        return shipped[rubric]
+
+    discovered = RiskClassifier.discover_builtin_rubrics(workspace)
+    path = discovered.get(rubric)
+    if path:
+        path = path.resolve()
+        shipped_paths = {p.resolve() for p in RiskClassifier.shipped_rubrics().values()}
+        if path in shipped_paths:
+            return path
+        return _trusted_rubric_path(workspace, str(path), rubrics_dir)
+    return _trusted_rubric_path(workspace, rubric, rubrics_dir)
 
 
 def main():
@@ -207,12 +475,21 @@ def main():
     if risk_threshold not in ("L0", "L1", "L2", "L3", "L4"):
         print(f"::error::Invalid risk_threshold '{risk_threshold}'. Must be one of: L0, L1, L2, L3, L4")
         sys.exit(1)
-    rubric = get_env("INPUT_RUBRIC", "default")
+    # "" = unset -> the repo's .guardspine/config.yml rubric_packs list applies.
+    # Any explicit value (including "default") overrides that list. Resolved to
+    # "default" only after the distinction has been captured.
+    rubric_input = get_env("INPUT_RUBRIC", "").strip()
+    rubric_explicit = bool(rubric_input)
+    rubric = rubric_input or "default"
     github_token = get_env("INPUT_GITHUB_TOKEN")
     post_comment = parse_bool(get_env("INPUT_POST_COMMENT", "true"))
     generate_bundle = parse_bool(get_env("INPUT_GENERATE_BUNDLE", "true"))
     upload_sarif = parse_bool(get_env("INPUT_UPLOAD_SARIF", "false"))
     fail_on_high_risk = parse_bool(get_env("INPUT_FAIL_ON_HIGH_RISK", "false"))
+    # Default true: a swallowed dashboard-sync failure means the governance
+    # record does not exist, so the run must not exit green (see final gate).
+    fail_on_dashboard_sync_error = parse_bool(get_env("INPUT_FAIL_ON_DASHBOARD_SYNC_ERROR", "true"))
+    dashboard_sync_failed = False
 
     # Optional AI API keys
     openai_key = get_env("INPUT_OPENAI_API_KEY") or get_env("OPENAI_API_KEY")
@@ -244,13 +521,12 @@ def main():
     pii_shield_sanitize_comments = parse_bool(get_env("INPUT_PII_SHIELD_SANITIZE_COMMENTS", "true"))
     pii_shield_sanitize_bundle = parse_bool(get_env("INPUT_PII_SHIELD_SANITIZE_BUNDLE", "true"))
     pii_shield_sanitize_sarif = parse_bool(get_env("INPUT_PII_SHIELD_SANITIZE_SARIF", "true"))
-    pii_safe_regex_list = get_env(
-        "INPUT_PII_SAFE_REGEX_LIST",
-        '[{"pattern": "^[a-f0-9]{40,64}$", "name": "SafeGitSHA"}, {"pattern": "_hash$", "name": "HashFieldSuffix"}]',
-    )
-    # Forward PII_SAFE_REGEX_LIST to the PII-Shield sidecar via env var
-    # (v1.2.0+ reads this to bypass entropy checks for whitelisted patterns)
-    os.environ["PII_SAFE_REGEX_LIST"] = pii_safe_regex_list
+    # Read but no longer forwarded anywhere. The old code exported this as
+    # an environment variable for the engine; in pii-shield-wasi 2.1.1 that
+    # variable is ignored when it parses and terminates the WASM runtime
+    # when it does not (measured) -- so exporting it turned a config typo
+    # into a total redaction outage. The client warns that it is ignored.
+    pii_safe_regex_list = get_env("INPUT_PII_SAFE_REGEX_LIST")
     pii_client = PIIShieldClient(
         enabled=pii_shield_enabled,
         mode=pii_shield_mode,
@@ -295,24 +571,14 @@ def main():
         print(f"::error::Risk policy file not found: {risk_policy_path}")
         sys.exit(1)
 
-    rubric_path: Optional[Path] = None
-    builtin_rubrics = RiskClassifier.discover_builtin_rubrics(workspace)
-    builtin_names = RiskClassifier.builtin_names(workspace)
-    if rubric in builtin_rubrics:
-        rubric_path = builtin_rubrics[rubric]
-    elif rubric not in builtin_names:
-        bases = [workspace]
-        if rubrics_dir:
-            bases.append(rubrics_dir)
-        resolved_rubric = resolve_existing_file(
-            rubric,
-            bases=bases,
-            extensions=("", ".yaml", ".yml"),
-        )
-        if not resolved_rubric:
-            print(f"::error::Rubric file not found: {rubric}")
-            sys.exit(1)
-        rubric_path = resolved_rubric
+    # On a pull request an unresolvable rubric raises RubricUnavailableError
+    # (caught at the boundary below) instead of returning None, so there is no
+    # longer a "fall back to default" branch here -- governing with a policy
+    # the config did not name is the defect that change removed.
+    rubric_path = _governing_rubric_path(workspace, rubric, rubrics_dir)
+    if not rubric_path and rubric not in RiskClassifier.builtin_names(workspace):
+        print(f"::error::Rubric file not found: {rubric}")
+        sys.exit(1)
 
     # GitHub context
     github_event_path = get_env("GITHUB_EVENT_PATH")
@@ -385,6 +651,28 @@ def main():
             sys.exit(1)
     print("::endgroup::")
 
+    # Load the governance rubric BEFORE the review. Constructing the
+    # classifier needs no analysis -- only classify() does -- and the reviewers
+    # have to be shown the packs it resolves, so there is exactly one pack list
+    # behind both halves of the verdict.
+    print("::group::Loading rubric")
+    if not workspace.exists():
+        print("::error::GITHUB_WORKSPACE is not set - cannot locate repository root for rubric loading")
+        sys.exit(1)
+    try:
+        classifier = RiskClassifier(
+            rubric=rubric,
+            rubric_path=rubric_path,
+            policy_path=risk_policy_path,
+            repo_root=workspace,
+            rubric_explicit=rubric_explicit,
+            config_packs=_base_ref_config_packs(workspace),
+        )
+    except Exception as exc:
+        print(f"::error::Failed to load rubric/policy: {exc}")
+        sys.exit(1)
+    print("::endgroup::")
+
     # Analyze diff
     print("::group::Analyzing changes")
     analyzer = DiffAnalyzer(
@@ -413,6 +701,12 @@ def main():
         rubric=rubric,
         deliberate=deliberate,
         ai_diff_content=diff_content_for_ai,
+        # The reviewers see the controls, not just the rubric's name. Taken
+        # from the classifier so the models and the regex evaluator are shown
+        # the SAME rules -- these are the packs it actually loaded, from the
+        # base ref, so a PR cannot rewrite what its reviewers are told to
+        # look for any more than it can rewrite what the evaluator enforces.
+        rubric_packs=classifier.rubric_prompt_packs(),
     )
     analysis["raw_diff_hash"] = analysis.get("diff_hash", "")
     analysis["ai_diff_hash"] = (
@@ -450,20 +744,6 @@ def main():
 
     # Classify risk
     print("::group::Classifying risk")
-    if not workspace.exists():
-        print("::error::GITHUB_WORKSPACE is not set - cannot locate repository root for rubric loading")
-        sys.exit(1)
-    try:
-        classifier = RiskClassifier(
-            rubric=rubric,
-            rubric_path=rubric_path,
-            policy_path=risk_policy_path,
-            repo_root=workspace,
-        )
-    except Exception as exc:
-        print(f"::error::Failed to load rubric/policy: {exc}")
-        sys.exit(1)
-
     risk_result = classifier.classify(analysis)
     risk_tier = risk_result["risk_tier"]
     risk_drivers = risk_result["risk_drivers"]
@@ -558,7 +838,7 @@ def main():
                 if pii_shield_fail_closed:
                     sys.exit(1)
         try:
-            commenter.post_decision_card(comment_body)
+            commenter.post_decision_card(comment_body, analysis.get("review_coverage"))
             print("Decision Card posted")
         except Exception as exc:
             print(f"::warning::Failed to post PR comment (check GITHUB_TOKEN permissions): {exc}")
@@ -570,6 +850,25 @@ def main():
     if generate_bundle:
         print("::group::Generating evidence bundle")
         generator = BundleGenerator()
+        # Optional anti-forgery signing key (PEM). When set, bundles are signed so
+        # auditors can verify offline against the producer's trusted public key.
+        # Unset -> bundles are unsigned (integrity tier only). No HMAC fallback:
+        # a bad key fails loud rather than silently producing a non-anti-forgery MAC.
+        attestation_key = (get_env("INPUT_ATTESTATION_KEY", "")
+                           or os.environ.get("GUARDSPINE_ATTESTATION_KEY", "")) or None
+        # Overrides the emitted signature.public_key_id (default: a fingerprint
+        # of the DER-encoded public key). Set this when the verifier (e.g. the
+        # GuardSpine backend) trusts a fixed, pre-configured key_id string
+        # instead -- see BundleGenerator._sign_bundle for the exact contract.
+        attestation_key_id = get_env("INPUT_ATTESTATION_KEY_ID", "") or None
+        # Extra entropy folded into the bundle_id seed only (commit_sha/context
+        # stay real everywhere else). Plain env var, not a formal action input,
+        # the same way STUB_DIFF_PATH/PYTHONPATH are CI-only hooks -- a run with
+        # no real PR (e.g. workflow_dispatch) otherwise always resolves the same
+        # repository/pr_number/commit_sha, so every run mints the identical
+        # bundle_id and a backend that rejects duplicate imports (409) refuses
+        # every run after the first. See BundleGenerator._generate_bundle_id.
+        bundle_id_nonce = os.environ.get("GUARDSPINE_BUNDLE_NONCE", "")
         if sanitization_summary:
             analysis["sanitization"] = dict(sanitization_summary)
         bundle = generator.create_bundle(
@@ -577,7 +876,11 @@ def main():
             analysis=analysis,
             risk_result=risk_result,
             repository=github_repository,
-            commit_sha=github_sha
+            commit_sha=github_sha,
+            attestation_key=attestation_key,
+            attestation_key_id=attestation_key_id,
+            id_nonce=bundle_id_nonce,
+            governance=build_governance_record(classifier, rubric_input=rubric),
         )
 
         if sanitization_summary:
@@ -609,6 +912,12 @@ def main():
                 if pii_shield_fail_closed:
                     sys.exit(1)
 
+        # The bundle was mutated after create_bundle stamped it (sanitization +
+        # optional PII redaction above); re-seal so bundle_hash matches the FINAL
+        # saved bytes -- and RE-SIGN with the same key so a signed artifact stays
+        # signed (seal_bundle refuses to silently drop a signature).
+        generator.seal_bundle(bundle, attestation_key=attestation_key, attestation_key_id=attestation_key_id)
+
         # Save bundle
         bundle_dir.mkdir(parents=True, exist_ok=True)
         bundle_path = bundle_dir / f"bundle-pr{pr_number}-{github_sha[:7]}.json"
@@ -627,16 +936,30 @@ def main():
             relative_bundle = bundle_path
         set_output("bundle_path", str(relative_bundle))
         set_output("bundle_id", bundle.get("bundle_id", ""))
+        # Published so a workflow can BRANCH on the attestation tier; a log line
+        # alone cannot be gated on, and the bundle is uploaded as a 90-day
+        # artifact either way.
+        set_output("bundle_signed", "true" if _bundle_is_signed(bundle) else "false")
         print(f"Bundle saved: {relative_bundle}")
         print(f"Bundle ID: {bundle['bundle_id']}")
+        attestation_notice = _attestation_notice(bundle)
+        if attestation_notice:
+            print(attestation_notice)
         print("guardspine_api_url: ", guardspine_api_url)
         print("guardspine_api_key set: ", guardspine_api_key and len(guardspine_api_key))
         # Sync bundle to GuardSpine dashboard
         if guardspine_api_url and guardspine_api_key:
-            if _post_to_backend(guardspine_api_url, guardspine_api_key, "/bundles/import", bundle):
-                print(f"Bundle synced to GuardSpine dashboard")
-            else:
+            import_result = _post_to_backend(guardspine_api_url, guardspine_api_key, "/bundles/import", bundle)
+            if _bundle_sync_failed(import_result):
+                dashboard_sync_failed = True
                 print("::warning::Bundle saved locally but dashboard sync failed")
+            else:
+                print(f"Bundle synced to GuardSpine dashboard")
+        elif guardspine_api_url or guardspine_api_key:
+            # Exactly one of url/key set: sync was intended but cannot happen.
+            # A silent skip here would defeat fail_on_dashboard_sync_error.
+            dashboard_sync_failed = True
+            print("::warning::GuardSpine sync misconfigured: set BOTH guardspine_api_url and guardspine_api_key")
 
         print("::endgroup::")
 
@@ -698,7 +1021,7 @@ def main():
             ),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        if _post_to_backend(guardspine_api_url, guardspine_api_key, "/approvals", approval_payload):
+        if _post_to_backend(guardspine_api_url, guardspine_api_key, "/approvals", approval_payload) is not None:
             print("Approval record synced to GuardSpine")
 
     # Determine exit status (decision engine is authoritative)
@@ -716,8 +1039,25 @@ def main():
     else:
         print(f"::notice::Decision Engine: MERGE - clean to merge (risk tier {risk_tier})")
         if auto_merge and risk_tier != "L4":
-            bundle_id = bundle["bundle_id"] if generate_bundle and bundle_path else "none"
-            _auto_merge(pr, auto_merge_method, risk_tier, bundle_id)
+            if fail_on_dashboard_sync_error and dashboard_sync_failed:
+                # Do not merge a PR whose governance record never landed; the
+                # fatal gate below will fail this run.
+                print("::warning::Skipping auto-merge: dashboard sync failed")
+            else:
+                bundle_id = bundle["bundle_id"] if generate_bundle and bundle_path else "none"
+                _auto_merge(pr, auto_merge_method, risk_tier, bundle_id)
+
+    # Evidence must durably land. A swallowed sync failure means the governance
+    # record does not exist, so a would-be-green run must fail instead (a block
+    # already exited 1 above with its own message). Escape hatch:
+    # fail_on_dashboard_sync_error: false.
+    if fail_on_dashboard_sync_error and dashboard_sync_failed:
+        print(
+            "::error::GuardSpine dashboard sync failed; the evidence bundle was not "
+            "recorded (see warnings above). Set fail_on_dashboard_sync_error: false "
+            "to make dashboard sync non-fatal."
+        )
+        sys.exit(1)
 
     sys.exit(0)
 
@@ -772,10 +1112,17 @@ def _map_findings(finding_dicts: list[dict]) -> list[AuditFinding]:
             provable = False
         mapped.append(AuditFinding(
             severity=normalize_severity(fd.get("severity", "medium")),
-            category=fd.get("zone", "general"),
+            category=fd.get("control_category") or fd.get("zone") or "general",
             location=location,
-            description=fd.get("message", ""),
-            recommendation=f"Review {fd.get('rule_id', 'finding')}",
+            description=(
+                f"{fd.get('control_name')}: {fd.get('message', '')}"
+                if fd.get("control_name") else fd.get("message", "")
+            ),
+            recommendation=(
+                f"Maps to {fd.get('rule_id')} ({fd.get('control_category')})"
+                if fd.get("control_category")
+                else f"Review {fd.get('rule_id', 'finding')}"
+            ),
             provable=provable,
         ))
     return mapped
@@ -910,4 +1257,13 @@ def set_output(name: str, value: str):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RubricUnavailableError as exc:
+        # A deliberate refusal, not a crash. Surfaced as a GitHub error
+        # annotation with a chosen exit code so the customer sees the reason
+        # and the remedy rather than a stack trace.
+        for line in str(exc).splitlines():
+            if line.strip():
+                print(f"::error::{line.strip()}")
+        sys.exit(1)

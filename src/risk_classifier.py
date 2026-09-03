@@ -16,6 +16,7 @@ from typing import Any, TYPE_CHECKING
 from dataclasses import dataclass
 
 import yaml
+from guardspine_prompts import RUBRIC_ALIASES, rubric_dir
 
 try:
     from .severity import normalize_severity, severity_rank, validate_severity
@@ -35,6 +36,12 @@ class Finding:
     line: int | None
     rule_id: str
     zone: str | None = None
+    control_category: str | None = None  # compliance control family, e.g. "CC-AccessControl"
+    control_name: str | None = None      # human control name, e.g. "Change Management"
+    # Which rubric pack produced this finding. Load-bearing once a repo selects
+    # several packs at once: without it "which pack flagged this?" is
+    # unanswerable, and a merged rule set is an opaque blob to the reviewer.
+    source_pack: str | None = None
     # `provable` defaults to FALSE: a finding earns hard-block authority only
     # by being a deterministic detection (AST/dataflow/entropy). Everything
     # produced here -- sensitive-zone keyword matches and rubric regex rules --
@@ -87,35 +94,8 @@ class RiskClassifier:
         ],
     }
 
-    # Legacy built-in rules used as fallback when rubric YAML files are unavailable.
-    LEGACY_RUBRICS = {
-        "default": {},
-        "soc2": {
-            "CC6.1": {"pattern": r"(auth|access|permission)", "severity": "high", "message": "Change management control affected"},
-            "CC6.2": {"pattern": r"(user|account|provision)", "severity": "medium", "message": "Access provisioning affected"},
-            "CC7.1": {"pattern": r"(CVE|vulnerab|patch|security)", "severity": "critical", "message": "Vulnerability management"},
-            "CC8.1": {"pattern": r"(terraform|kubernetes|docker|infra)", "severity": "high", "message": "Infrastructure change"},
-        },
-        "hipaa": {
-            "164.312.a": {"pattern": r"(phi|patient|medical|health)", "severity": "critical", "message": "PHI access control affected"},
-            "164.312.b": {"pattern": r"(audit|log|trail)", "severity": "high", "message": "Audit control affected"},
-            "164.312.e": {"pattern": r"(encrypt|tls|ssl|https)", "severity": "critical", "message": "Transmission security"},
-        },
-        "pci-dss": {
-            "3.4": {"pattern": r"(pan|card.number|credit)", "severity": "critical", "message": "Cardholder data handling"},
-            "6.5": {"pattern": r"(sql|inject|xss|csrf)", "severity": "critical", "message": "Secure coding requirement"},
-            "8.3": {"pattern": r"(password|mfa|auth)", "severity": "high", "message": "Authentication control"},
-        },
-    }
-    # Backward-compatible alias used by older tests/callers.
-    RUBRICS = LEGACY_RUBRICS
-
-    # Canonical aliases for shipped built-in rubric YAML files.
-    BUILTIN_ALIASES = {
-        "soc2": "soc2-controls",
-        "hipaa": "hipaa-safeguards",
-        "pci-dss": "pci-dss-requirements",
-    }
+    # Backward-compatible name for the catalogue package's canonical aliases.
+    BUILTIN_ALIASES = RUBRIC_ALIASES
 
     DEFAULT_ZONE_SEVERITY = {
         "payment": "critical",
@@ -147,12 +127,36 @@ class RiskClassifier:
         rubric_path: str | Path | None = None,
         policy_path: str | Path | None = None,
         repo_root: str | Path | None = None,
+        rubric_explicit: bool | None = None,
+        config_packs: list[str] | None = None,
     ):
         """Initialize classifier with rubric and optional policy overrides."""
         self.rubric = rubric
         self.repo_root = Path(repo_root) if repo_root else None
         self.rubric_path = Path(rubric_path) if rubric_path else None
         self.builtin_rubrics = self.discover_builtin_rubrics(self.repo_root)
+
+        # An explicit rubric choice always wins, so upgrading the Action never
+        # changes an existing workflow's behavior. The caller states whether the
+        # choice was explicit, because it is the only layer that can tell: by the
+        # time a name reaches here, an omitted input and `rubric: default` look
+        # identical, and entrypoint eagerly resolves "default" to the shipped
+        # default.yaml so "was a path supplied?" cannot answer it either.
+        if rubric_explicit is None:
+            rubric_explicit = bool(rubric_path) or rubric != "default"
+        # config_packs is supplied BY THE CALLER and must come from a source the
+        # PR author cannot edit (see entrypoint: it is read from the base ref).
+        # The classifier deliberately does not read .guardspine/config.yml from
+        # the workspace: actions/checkout gives us the PR head, so a PR could
+        # otherwise ship a one-rule pack that matches nothing, point the config
+        # at it, and be judged by a policy it wrote for itself.
+        self.requested_config_packs = list(config_packs or [])
+        self.config_packs: list[str] = (
+            [] if rubric_explicit else list(self.requested_config_packs)
+        )
+        self.loaded_config_packs: list[str] = []
+        self.skipped_config_packs: dict[str, str] = {}
+        self.fallback_applied = bool(rubric_explicit and self.requested_config_packs)
 
         if not self.rubric_path:
             self.rubric_path = self._resolve_rubric_path(rubric)
@@ -162,6 +166,7 @@ class RiskClassifier:
         self.zone_severity = dict(self.DEFAULT_ZONE_SEVERITY)
         self.size_thresholds = dict(self.DEFAULT_SIZE_THRESHOLDS)
 
+        self._rubric_prompt_rules: list[dict] = []
         self.rubric_rules, self.rubric_errors = self._load_rubric_rules()
 
         if policy_path:
@@ -169,17 +174,28 @@ class RiskClassifier:
 
     @classmethod
     def _builtin_dir_candidates(cls, repo_root: Path | None) -> list[Path]:
-        """Return candidate directories for shipped built-in rubric YAML files."""
+        """Return candidate directories for built-in rubric YAML files.
+
+        SHIPPED FIRST, deliberately. discover_builtin_rubrics() keeps the first
+        match for a given stem, so whichever directory comes first wins. With
+        repo paths first, a PR could commit rubrics/builtin/hipaa-safeguards.yaml
+        containing one rule that matches nothing and an explicit `rubric: hipaa`
+        would load THAT instead of the real pack -- a PR neutering the control
+        that judges it (reproduced: only the PR's NOOP rule loaded).
+
+        Repo directories are still searched, so a repo can add rubrics of its
+        own; it simply cannot take over a name the Action ships.
+        """
         candidates: list[Path] = []
+
+        candidates.append(Path(rubric_dir()))
+
         if repo_root:
             candidates.extend([
                 repo_root / "rubrics" / "builtin",
                 repo_root / ".guardspine" / "rubrics" / "builtin",
                 repo_root / ".codeguard" / "rubrics" / "builtin",
             ])
-
-        project_root = Path(__file__).resolve().parents[1]
-        candidates.append(project_root / "rubrics" / "builtin")
 
         seen: set[Path] = set()
         unique: list[Path] = []
@@ -210,11 +226,89 @@ class RiskClassifier:
         return discovered
 
     @classmethod
-    def builtin_names(cls, repo_root: str | Path | None = None) -> set[str]:
-        """Return all known built-in rubric names (discovered + legacy)."""
-        names = set(cls.LEGACY_RUBRICS.keys())
-        names.update(cls.discover_builtin_rubrics(repo_root).keys())
+    def parse_config_packs(cls, config_text: str) -> list[str]:
+        """Extract a normalized `rubric_packs` list from config.yml TEXT.
+
+        Takes TEXT, not a path, so the caller decides where the config came
+        from. That is the entire trust boundary: config read from the PR
+        checkout would let a PR choose the policy that judges it (ship a
+        one-rule pack matching nothing, point rubric_packs at it, get a clean
+        scan). entrypoint reads it from the base ref.
+
+        Returns [] for anything unusable -- this must never break a scan for a
+        repo that does not use the feature.
+        """
+        try:
+            raw = yaml.safe_load(config_text) or {}
+        except Exception:
+            return []
+        if not isinstance(raw, dict):
+            return []
+        packs = raw.get("rubric_packs")
+        if isinstance(packs, str):
+            packs = [packs]
+        if not isinstance(packs, list):
+            return []
+
+        # Aliases and their target stems are the same pack; collapse them so
+        # ["hipaa", "hipaa-safeguards"] cannot load one pack's rules twice.
+        seen: set[str] = set()
+        names: list[str] = []
+        for entry in packs:
+            if not isinstance(entry, (str, int)):
+                continue
+            name = str(entry).strip()
+            canonical = cls.BUILTIN_ALIASES.get(name, name)
+            if not name or canonical in seen:
+                continue
+            seen.add(canonical)
+            names.append(canonical)
+            if len(names) >= cls.MAX_CONFIG_PACKS:
+                break
         return names
+
+    @classmethod
+    def operational_rubric_packs(cls) -> dict[str, dict[str, int]]:
+        """Report what each SHIPPED pack actually enforces.
+
+        Returns {stem: {"declared": n, "compiled": m}}. A pack is only worth
+        offering when compiled > 0: resolving a filename is not the same as
+        working -- six-sigma.yaml ships 15 rules and zero patterns, so it loads
+        cleanly and enforces nothing. Callers that build a picker must consult
+        this rather than a directory listing.
+
+        Deliberately takes no repo_root and builds no classifier: this describes
+        the SHIPPED packs, and constructing a classifier per pack both costs
+        ~165ms with 30+ spurious warnings and, for "default", recursively reads
+        the repo's own config so the count came back wrong.
+        """
+        catalog: dict[str, dict[str, int]] = {}
+        for stem, path in sorted(cls.discover_builtin_rubrics().items()):
+            if stem in cls.BUILTIN_ALIASES:
+                continue  # alias of a stem already listed; not a distinct pack
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                declared = raw.get("rules") if isinstance(raw, dict) else raw
+                declared_n = len(declared) if isinstance(declared, (list, dict)) else 0
+                rules, _ = cls._parse_rubric_file(path, source_pack=stem)
+            except Exception:
+                continue
+            catalog[stem] = {
+                "declared": declared_n,
+                "compiled": sum(r["evaluator_eligible"] for r in rules),
+            }
+        return catalog
+
+    @classmethod
+    def builtin_names(cls, repo_root: str | Path | None = None) -> set[str]:
+        """Return all known built-in rubric names.
+
+        Formerly unioned a hardcoded LEGACY_RUBRICS table. That table also
+        supplied STUB RULES labelled with real control ids when a pack's YAML
+        was missing, so it has been deleted; the shipped catalogue supplies
+        every name it used to cover, aliases included.
+        """
+        return set(cls.discover_builtin_rubrics(repo_root).keys())
 
     def _resolve_rubric_path(self, rubric: str) -> Path | None:
         """Resolve rubric name/path to a concrete YAML file path when available."""
@@ -254,96 +348,275 @@ class RiskClassifier:
                 return candidate
         return None
 
-    def _load_rubric_rules(self) -> tuple[list[dict], list[str]]:
-        """Load rubric rules from built-ins or a YAML file."""
+    @staticmethod
+    def _parse_rubric_file(
+        path: Path, source_pack: str | None = None
+    ) -> tuple[list[dict], list[str]]:
+        """Parse ONE rubric YAML into normalized rule dicts + errors.
+
+        Split out of _load_rubric_rules so the same parsing/compiling path is
+        reused for every pack in a multi-pack load -- a second parser would
+        drift from this one (the repo already carries two rubric loaders that
+        disagree about duplicate ids).
+
+        source_pack is stamped on every rule so a finding can name the pack it
+        came from; merging without it makes "which pack flagged this?"
+        unanswerable.
+        """
         rules: list[dict] = []
         errors: list[str] = []
 
-        if self.rubric_path:
-            if not self.rubric_path.exists():
-                raise FileNotFoundError(f"Rubric file not found: {self.rubric_path}")
-            try:
-                raw = yaml.safe_load(self.rubric_path.read_text()) or {}
-            except Exception as exc:
-                raise ValueError(f"Failed to parse rubric YAML {self.rubric_path}: {exc}") from exc
+        if not path.exists():
+            raise FileNotFoundError(f"Rubric file not found: {path}")
+        try:
+            raw = yaml.safe_load(path.read_text()) or {}
+        except Exception as exc:
+            raise ValueError(f"Failed to parse rubric YAML {path}: {exc}") from exc
 
-            raw_rules = raw.get("rules") if isinstance(raw, dict) else raw
-            if isinstance(raw_rules, dict):
-                iterable = []
-                for rid, val in raw_rules.items():
-                    if isinstance(val, dict):
-                        iterable.append({"id": rid, **val})
-                    else:
-                        iterable.append({"id": rid, "pattern": str(val)})
-            elif isinstance(raw_rules, list):
-                iterable = raw_rules
-            else:
-                iterable = []
-
-            for idx, rule in enumerate(iterable):
-                if not isinstance(rule, dict):
-                    errors.append(f"Rule {idx} skipped: invalid rule shape")
-                    continue
-
-                rid = str(rule.get("id") or f"rule_{idx}")
-                raw_patterns: list[str] = []
-                if isinstance(rule.get("pattern"), str):
-                    raw_patterns.append(rule["pattern"])
-                patterns = rule.get("patterns")
-                if isinstance(patterns, list):
-                    raw_patterns.extend([p for p in patterns if isinstance(p, str)])
-                elif isinstance(patterns, str):
-                    raw_patterns.append(patterns)
-
-                compiled_patterns: list[re.Pattern] = []
-                for raw_pattern in raw_patterns:
-                    try:
-                        compiled_patterns.append(re.compile(raw_pattern, re.IGNORECASE))
-                    except Exception as exc:
-                        errors.append(f"Rule {rid} skipped pattern {raw_pattern!r}: {exc}")
-
-                if not compiled_patterns:
-                    if not raw_patterns:
-                        errors.append(f"Rule {rid} skipped: no valid pattern(s)")
-                    continue
-
-                exceptions = rule.get("exceptions", [])
-                if isinstance(exceptions, str):
-                    exceptions = [exceptions]
-                elif not isinstance(exceptions, list):
-                    exceptions = []
-
-                rules.append({
-                    "id": rid,
-                    "severity": normalize_severity(rule.get("severity", "medium")),
-                    "message": (
-                        rule.get("message")
-                        or rule.get("description")
-                        or "Policy rule triggered"
-                    ),
-                    "pattern": raw_patterns[0],
-                    "patterns": raw_patterns,
-                    "compiled": compiled_patterns[0],  # backwards compatibility
-                    "compiled_patterns": compiled_patterns,
-                    "exceptions": [str(e) for e in exceptions],
-                })
+        raw_rules = raw.get("rules") if isinstance(raw, dict) else raw
+        if isinstance(raw_rules, dict):
+            iterable = []
+            for rid, val in raw_rules.items():
+                if isinstance(val, dict):
+                    iterable.append({"id": rid, **val})
+                else:
+                    iterable.append({"id": rid, "pattern": str(val)})
+        elif isinstance(raw_rules, list):
+            iterable = raw_rules
         else:
-            for rid, rule in self.LEGACY_RUBRICS.get(self.rubric, {}).items():
-                try:
-                    compiled = re.compile(rule["pattern"], re.IGNORECASE)
-                except Exception as exc:
-                    errors.append(f"Rule {rid} skipped: {exc}")
-                    compiled = None
-                rules.append({
-                    "id": rid,
-                    "severity": normalize_severity(rule.get("severity", "medium")),
-                    "message": rule.get("message", "Policy rule triggered"),
-                    "pattern": rule.get("pattern", ""),
-                    "compiled": compiled,
-                })
+            iterable = []
 
+        prefix = f"[{source_pack}] " if source_pack else ""
+
+        # The pack's display identity, stamped onto every rule. The reviewer
+        # models are shown these rules grouped by pack (see
+        # rubric_prompt_packs), and a finding that cites "SOX-302" is only
+        # useful if the block above it names SOX ITGC. Carried on the rule
+        # rather than in a side table so there is one place a rule's origin
+        # lives, and no second read of the YAML -- this file already warns
+        # that a second parser drifts from this one.
+        pack_name = raw.get("name") if isinstance(raw, dict) else None
+        pack_version = raw.get("version") if isinstance(raw, dict) else None
+
+        for idx, rule in enumerate(iterable):
+            if not isinstance(rule, dict):
+                errors.append(f"{prefix}Rule {idx} skipped: invalid rule shape")
+                continue
+
+            rid = str(rule.get("id") or f"rule_{idx}")
+            raw_patterns: list[str] = []
+            if isinstance(rule.get("pattern"), str):
+                raw_patterns.append(rule["pattern"])
+            patterns = rule.get("patterns")
+            if isinstance(patterns, list):
+                raw_patterns.extend([p for p in patterns if isinstance(p, str)])
+            elif isinstance(patterns, str):
+                raw_patterns.append(patterns)
+
+            compiled_patterns: list[re.Pattern] = []
+            for raw_pattern in raw_patterns:
+                try:
+                    compiled_patterns.append(re.compile(raw_pattern, re.IGNORECASE))
+                except Exception as exc:
+                    errors.append(f"{prefix}Rule {rid} skipped pattern {raw_pattern!r}: {exc}")
+
+            exceptions = rule.get("exceptions", [])
+            if isinstance(exceptions, str):
+                exceptions = [exceptions]
+            elif not isinstance(exceptions, list):
+                exceptions = []
+
+            enabled = rule.get("enabled", True) is not False
+            evaluator_eligible = enabled and bool(compiled_patterns)
+            reviewer_eligible = enabled and (not raw_patterns or bool(compiled_patterns))
+
+            rules.append({
+                "id": rid,
+                "severity": normalize_severity(rule.get("severity", "medium")),
+                "message": (
+                    rule.get("message")
+                    or rule.get("description")
+                    or "Policy rule triggered"
+                ),
+                "control_category": rule.get("category"),
+                "control_name": rule.get("name"),
+                "pattern": raw_patterns[0] if raw_patterns else "",
+                "patterns": raw_patterns,
+                "compiled": compiled_patterns[0] if compiled_patterns else None,
+                "compiled_patterns": compiled_patterns,
+                "evaluator_eligible": evaluator_eligible,
+                "reviewer_eligible": reviewer_eligible,
+                "exceptions": [str(e) for e in exceptions],
+                "source_pack": source_pack,
+                "pack_name": pack_name or source_pack,
+                "pack_version": pack_version,
+            })
+
+        return rules, errors
+
+    def rubric_prompt_packs(self) -> list[dict]:
+        """The loaded rules, shaped for the reviewer models' prompt.
+
+        A rubric is not only a regex list -- it is what the models are told to
+        look for once the risk tier decides they should look. Built from
+        the normalized reviewer-eligible rules. This includes semantic
+        controls without a pattern, but never disabled rules or invalid regexes.
+
+        Grouped by pack and in load order, because a finding citing SOX-302
+        means nothing unless the block naming SOX ITGC sits above it.
+        """
+        packs: dict[str, dict] = {}
+        for rule in self._rubric_prompt_rules:
+            key = rule.get("source_pack") or self.rubric
+            pack = packs.setdefault(key, {
+                "name": rule.get("pack_name") or key,
+                "version": rule.get("pack_version") or "?",
+                "rules": [],
+            })
+            pack["rules"].append({
+                "id": rule.get("id"),
+                "severity": rule.get("severity"),
+                # The loaded rule stores these under the names the evaluator
+                # uses; the prompt renderer is shared with the spreadsheet lane
+                # and expects a rubric's own vocabulary.
+                "name": rule.get("control_name") or rule.get("id"),
+                "description": rule.get("message") or "",
+                "reviewer_only": not rule.get("evaluator_eligible"),
+            })
+        return list(packs.values())
+
+
+    def _load_rubric_rules(self) -> tuple[list[dict], list[str]]:
+        """Load rubric rules from a config.yml pack list, a file, or built-ins.
+
+        Precedence (highest first):
+          1. an explicit rubric file/name on the workflow's `rubric:` input
+          2. `rubric_packs:` in the repo's .guardspine/config.yml
+          3. the legacy built-in table
+
+        (2) exists because onboarding has always WRITTEN that list and the
+        Action never read it, so every onboarded repo silently ran whatever
+        single rubric its workflow hardcoded, ignoring its own config.
+        """
+        errors: list[str] = []
+
+        if self.config_packs:
+            rules, errors = self._load_pack_rules(self.config_packs)
+            if not rules:
+                # NEVER enforce less after an upgrade than before it. Every repo
+                # onboarded to date carries a config listing "security-baseline"
+                # and "pii-shield", neither of which is a real pack -- honoring
+                # that list literally would take those repos from the default
+                # rules to ZERO rules, silently disabling rubric enforcement
+                # fleet-wide. An unusable pack list falls back to the previous
+                # behavior, loudly.
+                errors.append(
+                    "No rubric_packs from .guardspine/config.yml could be loaded; "
+                    f"falling back to rubric {self.rubric!r}"
+                )
+                self.config_packs = []
+                self.fallback_applied = True
+                fallback, fallback_errors = self._load_configured_rubric()
+                rules, errors = fallback, errors + fallback_errors
+        else:
+            rules, errors = self._load_configured_rubric()
+
+        self._rubric_prompt_rules = [r for r in rules if r["reviewer_eligible"]]
+        rules = [r for r in rules if r["evaluator_eligible"]]
         for err in errors:
             self._warn(err)
+        return rules, errors
+
+    def _load_configured_rubric(self) -> tuple[list[dict], list[str]]:
+        """Load the single rubric named by the `rubric:` input (pre-pack path)."""
+        if self.rubric_path:
+            return self._parse_rubric_file(self.rubric_path, source_pack=self.rubric)
+        # No YAML for this name. Previously this substituted three hardcoded
+        # regexes carrying real control ids, so a scan could cite HIPAA
+        # 164.312.a while the actual pack never loaded. Emit nothing and say so.
+        return [], [
+            f"Rubric {self.rubric!r} has no shipped definition; no rules were "
+            "loaded. It must not be reported as governing this scan."
+        ]
+
+    # A committed config is attacker-controlled (anyone who can open a PR can
+    # edit it), so a pack name must never become an arbitrary filesystem read.
+    MAX_CONFIG_PACKS = 32
+
+    @classmethod
+    def shipped_rubrics(cls) -> dict[str, Path]:
+        """Rubric YAMLs packaged INSIDE the Action image.
+
+        Deliberately excludes discover_builtin_rubrics()'s repo-root candidates:
+        those scan directories the PR controls, and first-match-wins means a PR
+        that drops its own rubrics/builtin/hipaa-safeguards.yaml would shadow the
+        real pack. Only these paths are safe to resolve a config pack against.
+        """
+        shipped: dict[str, Path] = {}
+        directory = Path(rubric_dir())
+        if directory.exists():
+            for ext in ("*.yaml", "*.yml"):
+                for file_path in directory.glob(ext):
+                    shipped.setdefault(file_path.stem, file_path)
+        for alias, stem in cls.BUILTIN_ALIASES.items():
+            if stem in shipped:
+                shipped.setdefault(alias, shipped[stem])
+        return shipped
+
+    def _resolve_pack_path(self, pack: str) -> Path | None:
+        """Resolve a config pack name against SHIPPED packs only.
+
+        Repo-local rubric files are intentionally NOT reachable from config:
+        they live in the PR checkout, so honoring them would reintroduce the
+        "a PR picks its own policy" hole from the other direction.
+
+        NOTE, and it is important: the `rubric:` input is NOT a trusted
+        alternative. On `pull_request` events GitHub runs the workflow file from
+        the PR's merge commit, so a PR can edit `rubric:` -- or the whole
+        workflow -- just as easily. An earlier version of this comment claimed
+        the workflow came from the base branch; that is false and was the wrong
+        basis for a security decision. The Action cannot defend its own
+        invocation; that requires branch protection plus backend-side checking
+        that the packs an org expects are the packs a scan actually reported.
+        """
+        return self.shipped_rubrics().get(pack)
+
+    def _load_pack_rules(self, packs: list[str]) -> tuple[list[dict], list[str]]:
+        """Load and concatenate several packs.
+
+        Rules are kept per (pack, rule_id), NOT deduplicated by bare rule id.
+        Two packs legitimately declaring the same id is not ambiguous once every
+        finding carries its source_pack, and dropping a colliding rule would let
+        one pack silently disable another pack's control -- weaker enforcement
+        from a naming coincidence. The pack LIST is deduplicated instead, so a
+        repeated name cannot double-report.
+        """
+        rules: list[dict] = []
+        errors: list[str] = []
+
+        for pack in packs:
+            path = self._resolve_pack_path(pack)
+            if path is None:
+                reason = (
+                    f"Rubric pack {pack!r} from .guardspine/config.yml is not a "
+                    "pack shipped with this Action; skipped. (Repo-local rubric "
+                    "files are not selectable here -- point the workflow's "
+                    "`rubric:` input at one instead.)"
+                )
+                self.skipped_config_packs[pack] = reason
+                errors.append(reason)
+                continue
+            try:
+                pack_rules, pack_errors = self._parse_rubric_file(path, source_pack=pack)
+            except (OSError, ValueError) as exc:
+                reason = f"Rubric pack {pack!r} failed to load: {exc}"
+                self.skipped_config_packs[pack] = reason
+                errors.append(reason)
+                continue
+            self.loaded_config_packs.append(pack)
+            errors.extend(pack_errors)
+            rules.extend(pack_rules)
+
         return rules, errors
 
     def _validate_policy(self, policy: dict[str, Any], path: Path) -> None:
@@ -517,14 +790,9 @@ class RiskClassifier:
                 ai_concerns = ai_summary["concerns"]
             for idx, concern in enumerate(ai_concerns[:3]):
                 findings.append(Finding(
-                    id=f"AI-CONCERN-{idx}",
-                    severity="high",
-                    message=f"AI concern: {concern}",
-                    file="",
-                    line=None,
-                    rule_id="ai-consensus",
-                    zone=None,
-                    provable=False,
+                    id=f"AI-CONCERN-{idx}", severity="high",
+                    message=f"AI concern: {concern}", file="", line=None,
+                    rule_id="ai-consensus", zone=None, provable=False,
                 ))
 
         elif consensus_risk == "request_changes":
@@ -539,14 +807,9 @@ class RiskClassifier:
                 ai_concerns = ai_summary["concerns"]
             for idx, concern in enumerate(ai_concerns[:3]):
                 findings.append(Finding(
-                    id=f"AI-MINORITY-{idx}",
-                    severity="medium",
-                    message=f"AI minority concern: {concern}",
-                    file="",
-                    line=None,
-                    rule_id="ai-consensus",
-                    zone=None,
-                    provable=False,
+                    id=f"AI-MINORITY-{idx}", severity="medium",
+                    message=f"AI minority concern: {concern}", file="", line=None,
+                    rule_id="ai-consensus", zone=None, provable=False,
                 ))
 
         elif consensus_risk == "comment":
@@ -771,6 +1034,9 @@ class RiskClassifier:
                     file=path,
                     line=matched_line,
                     rule_id=rule.get("id", ""),
+                    control_category=rule.get("control_category"),
+                    control_name=rule.get("control_name"),
+                    source_pack=rule.get("source_pack"),
                 ))
 
         return findings
@@ -874,7 +1140,14 @@ class RiskClassifier:
             "line": finding.line,
             "rule_id": finding.rule_id,
             "zone": finding.zone,
+            "control_category": finding.control_category,
+            "control_name": finding.control_name,
             "provable": finding.provable,
+            # Reaches the evidence bundle. NOT yet rendered in the PR decision
+            # card or SARIF: entrypoint remaps these into decision_engine.Finding,
+            # which has no pack field, and sarif_exporter ignores it. Surfacing
+            # it there is separate work -- do not claim it here.
+            "source_pack": finding.source_pack,
         }
 
     def _generate_rationale(self, tier: str, drivers: list, findings: list) -> str:
