@@ -65,6 +65,21 @@ jobs:
           path: .guardspine/bundles/
 ```
 
+> **Pin this action by commit SHA.** The examples above use a moving tag for
+> readability, but this step receives your API keys. A moving tag (`@v1`,
+> `@v2`, `@v2.2.0`) resolves to whatever that ref points at when the workflow
+> runs, so anyone who can move the tag — or push a new image to the matching
+> registry tag — can read every secret passed to the step. Note that the
+> examples already pin `actions/checkout` and `actions/upload-artifact` by SHA;
+> apply the same rule here, because this is the step holding the credentials:
+>
+> ```yaml
+> - uses: DNYoussef/guardspine-code-action@<full-40-char-commit-sha> # v2.x.y
+> ```
+>
+> This follows [GitHub's hardening guidance](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#using-third-party-actions).
+> Dependabot updates SHA pins and keeps the trailing version comment current.
+
 **3. Open a PR.** You will see a Decision Card comment with the verdict (merge / merge-with-conditions / block), risk tier, and findings. The evidence bundle appears in workflow artifacts.
 
 **Verify a bundle locally** (optional):
@@ -342,6 +357,33 @@ Requires `contents: write` permission on the workflow.
 | `merge_sha` | Merge commit SHA (if merged) |
 
 ## Advanced Usage
+
+### Recording Human Approvals
+
+Each bundle has a `human_review` block with the commit analyzed and a status:
+`recorded`, `none` or `unavailable` (the review lookup failed). Every approver also gets a sealed
+`approval_granted` event naming the review and the commit it approved. Only a
+person's current approval of the commit this run analyzed counts. Bots, the PR
+author, withdrawn approvals and approvals of other commits don't. If the PR's head
+moves during the run, or the analyzed diff doesn't match that commit (including
+diffs too large for one API response), the status is `unavailable`. PII-Shield
+leaves approver logins in place, since naming them is the point of the record.
+
+A `pull_request` run usually happens before anyone has approved, so also run on
+approvals. This runs the full analysis again, including any AI review you've
+configured, and the `if` limits that to approvals. Review runs never auto-merge,
+even with `auto_merge` on:
+
+```yaml
+on:
+  pull_request:
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  analyze:
+    if: github.event_name != 'pull_request_review' || github.event.review.state == 'approved'
+```
 
 ### Custom Risk Threshold per Branch
 
